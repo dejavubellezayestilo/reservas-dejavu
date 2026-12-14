@@ -50,7 +50,7 @@
     <div class="max-w-6xl mx-auto px-4 py-4 flex flex-wrap items-center justify-between gap-3">
       <div>
         <h1 class="text-xl sm:text-2xl font-bold tracking-wide text-crema-50">DEJAVU · Estudio</h1>
-        <p class="text-xs sm:text-sm text-crema-300">Turnos online · Peluquería &amp; Uñas</p>
+        <p class="text-xs sm:text-sm text-crema-300">Turnos online · Peluquería &amp; Uñas <span id="syncStatusLabel" class="ml-2 text-emerald-300 font-semibold">· Sincronizado</span></p>
       </div>
       <div class="flex items-center bg-choco-800 p-1 rounded-xl border border-choco-700">
         <button id="btnViewClient" onclick="switchMode('client')" class="px-3 sm:px-4 py-1.5 rounded-lg text-xs sm:text-sm font-semibold transition bg-crema-100 text-choco-900 shadow">
@@ -498,7 +498,9 @@
   </div>
 
   <script>
-    const STORAGE_KEY = 'dejavu_reservas_v2';
+    const FIREBASE_DB_URL = 'https://turnos-deja-vu-default-rtdb.firebaseio.com';
+
+    const STORAGE_KEY = 'dejavu_reservas_v3';
     const TIME_SLOTS = [
       '09:00', '10:00', '11:00', '12:00', '13:00',
       '14:00', '15:00', '16:00', '17:00', '18:00', '19:00'
@@ -535,7 +537,7 @@
           { id: 'u3', name: 'Esmaltado semipermanente', price: 15000 },
           { id: 'u4', name: 'Esculpidas en acrygel cualquier largo', price: 24000 },
           { id: 'u5', name: 'Service de acrygel hasta 21 días', price: 23000 },
-          { id: 'u6', name: 'Kapping gel', price: 18 },
+          { id: 'u6', name: 'Kapping gel', price: 18000 },
           { id: 'u7', name: 'Soft gel cualquier largo', price: 23000 },
           { id: 'u8', name: 'Press on personalizadas', price: 12500 },
           { id: 'u9', name: 'Full set nail art extra', price: 3000 },
@@ -557,7 +559,41 @@
       bookings: []
     };
 
-    let state = loadState();
+    function normalizeState(parsed) {
+      const p = parsed || {};
+      const listBookings = Array.isArray(p.bookings)
+        ? p.bookings
+        : (p.bookings && typeof p.bookings === 'object' ? Object.values(p.bookings) : []);
+
+      return {
+        settings: { ...DEFAULT_STATE.settings, ...(p.settings || {}) },
+        services: {
+          peluqueria: Array.isArray(p.services?.peluqueria) ? p.services.peluqueria : DEFAULT_STATE.services.peluqueria,
+          unas: Array.isArray(p.services?.unas) ? p.services.unas : DEFAULT_STATE.services.unas
+        },
+        blockedDates: {
+          peluqueria: Array.isArray(p.blockedDates?.peluqueria) ? p.blockedDates.peluqueria : [],
+          unas: Array.isArray(p.blockedDates?.unas) ? p.blockedDates.unas : []
+        },
+        blockedSlots: {
+          peluqueria: p.blockedSlots?.peluqueria || {},
+          unas: p.blockedSlots?.unas || {}
+        },
+        bookings: listBookings
+      };
+    }
+
+    function loadLocalState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return JSON.parse(JSON.stringify(DEFAULT_STATE));
+        return normalizeState(JSON.parse(raw));
+      } catch (e) {
+        return JSON.parse(JSON.stringify(DEFAULT_STATE));
+      }
+    }
+
+    let state = loadLocalState();
     let isAdminAuthenticated = false;
     let currentMonth = new Date();
     currentMonth.setDate(1);
@@ -567,35 +603,62 @@
     let selectedServiceIds = new Set();
     let adminSelectedServiceIds = new Set();
 
-    function loadState() {
+    function getCleanDbUrl() {
+      return (FIREBASE_DB_URL || '').trim().replace(/\/+$/, '');
+    }
+
+    function setSyncLabel(text, isOk = true) {
+      const el = document.getElementById('syncStatusLabel');
+      if (!el) return;
+      el.textContent = text;
+      el.className = isOk ? 'ml-2 text-emerald-300 font-semibold' : 'ml-2 text-amber-300 font-semibold';
+    }
+
+    async function pushCloudState() {
+      const baseUrl = getCleanDbUrl();
+      if (!baseUrl) return;
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return JSON.parse(JSON.stringify(DEFAULT_STATE));
-        const parsed = JSON.parse(raw);
-        return {
-          settings: { ...DEFAULT_STATE.settings, ...(parsed.settings || {}) },
-          services: {
-            peluqueria: parsed.services?.peluqueria || DEFAULT_STATE.services.peluqueria,
-            unas: parsed.services?.unas || DEFAULT_STATE.services.unas
-          },
-          blockedDates: {
-            peluqueria: parsed.blockedDates?.peluqueria || [],
-            unas: parsed.blockedDates?.unas || []
-          },
-          blockedSlots: {
-            peluqueria: parsed.blockedSlots?.peluqueria || {},
-            unas: parsed.blockedSlots?.unas || {}
-          },
-          bookings: parsed.bookings || []
-        };
-      } catch (e) {
-        return JSON.parse(JSON.stringify(DEFAULT_STATE));
+        await fetch(`${baseUrl}/dejavu_state.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(state)
+        });
+        setSyncLabel('· Nube activa', true);
+      } catch (err) {
+        setSyncLabel('· Error de red', false);
+      }
+    }
+
+    async function pullCloudState() {
+      const baseUrl = getCleanDbUrl();
+      if (!baseUrl) {
+        setSyncLabel('· Modo local', false);
+        return;
+      }
+      try {
+        const res = await fetch(`${baseUrl}/dejavu_state.json?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) {
+          setSyncLabel('· Revisar reglas DB', false);
+          return;
+        }
+        const data = await res.json();
+        if (data && typeof data === 'object') {
+          state = normalizeState(data);
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+          renderAll();
+          setSyncLabel('· Nube activa', true);
+        } else {
+          await pushCloudState();
+        }
+      } catch (err) {
+        setSyncLabel('· Sin conexión nube', false);
       }
     }
 
     function saveState() {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       updatePendingBadge();
+      pushCloudState();
     }
 
     function resetDemoData() {
@@ -940,8 +1003,10 @@
       setTimeout(() => (btn.textContent = 'Copiar alias'), 1800);
     }
 
-    function submitBooking(e) {
+    async function submitBooking(e) {
       e.preventDefault();
+      await pullCloudState();
+
       if (!selectedDate) {
         alert('Por favor seleccioná una fecha disponible en el calendario.');
         return;
@@ -1161,7 +1226,7 @@
                 Confirmar turno
               </button>
             ` : `
-              <button onclick="openConfirmModalForBooking('${bk.id}')" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
+              <button onclick="openConfirmModalForBooking('${bk.id}')" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
                 Reenviar WPP
               </button>
             `}
@@ -1426,6 +1491,8 @@
     }
 
     renderAll();
+    pullCloudState();
+    setInterval(pullCloudState, 15000);
   </script>
 </body>
 </html>
